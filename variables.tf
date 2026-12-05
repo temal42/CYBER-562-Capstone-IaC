@@ -26,20 +26,20 @@ variable "db_subnet_group_name" {
 
 variable "instance_profile_name" {
   type        = string
-  default     = "LabInstanceProfile"
-  description = "Pre-provisioned lab instance profile (wraps LabRole). IAM cannot be created in the lab."
+  default     = "Inventory-App-Role"
+  description = "Pre-provisioned Academy instance profile. IAM cannot be created in the lab."
 }
 
 variable "source_launch_template_name" {
   type        = string
-  default     = "Example-LT"
-  description = "Lab's launch template; we read its AMI and user data (PHP app + SQL dump) and build our own template from it."
+  default     = "Project-LT"
+  description = "Pre-provisioned Academy launch template; we reuse its AMI and user data."
 }
 
-variable "bastion_sg_id" {
+variable "ssh_key_name" {
   type        = string
-  default     = null
-  description = "Optional: security group of the admin/bastion host allowed to SSH to app servers"
+  default     = "vockey"
+  description = "Pre-provisioned Academy EC2 key pair used for bastion and app-server SSH."
 }
 
 # ---- Database / secret ----

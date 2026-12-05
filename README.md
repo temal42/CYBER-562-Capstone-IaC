@@ -1,19 +1,20 @@
 # Capstone IaC (Terraform)
 
-Provisions: RDS MySQL, Secrets Manager secret, security groups, ALB + target group,
-launch template, Auto Scaling group with target tracking.
+Provisions: RDS MySQL with an RDS-managed Secrets Manager password, an app connection
+secret, security groups, ALB + target group, launch template, Auto Scaling group with
+target tracking, and a private SSM admin host.
 
-Reuses lab resources (VPC, subnets, DB subnet group, instance profile, Example-LT) as inputs/data sources.
+Reuses lab resources (VPC, subnets, DB subnet group, instance profile, Project-LT) as inputs/data sources.
 
 ## How the pieces fit together
 
 ```
 Internet --> ALB (public subnets) --> Web servers in Auto Scaling group (private subnets) --> RDS MySQL (database subnets)
                                               |
-                                              +--> Secrets Manager (DB host, username, password)
+                                              +--> Secrets Manager (RDS-managed password + app connection secret)
 ```
 
-- Visitors only ever reach the load balancer.
+- The ALB is the only internet-facing resource; admin access uses Systems Manager.
 - Web servers accept traffic only from the load balancer.
 - The database accepts traffic only from the web servers.
 
@@ -106,12 +107,12 @@ Replace `<vpc-id>` in the second command with the ID from the first.
 
 Write down which subnet IDs are the **public pair**, the **private app pair**, and the **database pair**. If the Name tags don't make it obvious, check the console (VPC > Subnets > Route table): a public subnet has a route to an Internet Gateway.
 
-Also look up the Example-LT launch template and the instance profile name:
+Also look up the launch template and instance profile names:
 ```bash
 aws ec2 describe-launch-templates --query 'LaunchTemplates[].LaunchTemplateName'
 aws iam list-instance-profiles --query 'InstanceProfiles[].InstanceProfileName'
 ```
-(If the IAM command is denied, check the Example-LT details in the console. The lab's profile is usually `LabInstanceProfile`.)
+The assignment calls its template `Example-LT`; this active lab provides `Project-LT` and `Inventory-App-Role`.
 
 ## 6. Write the Terraform: variables.tf (the inputs)
 
@@ -171,7 +172,6 @@ terraform {
   required_version = ">= 1.5"
   required_providers {
     aws    = { source = "hashicorp/aws", version = "~> 5.0" }
-    random = { source = "hashicorp/random", version = "~> 3.5" }
   }
 }
 
@@ -181,7 +181,7 @@ provider "aws" {
 ```
 
 - The `aws` provider has no credentials in it because it picks them up from your environment variables.
-- The `random` provider is for the generated passwords.
+- RDS generates and manages its master password in Secrets Manager.
 
 ## 9. main.tf, section 2: IAM design (comments only)
 
@@ -194,8 +194,7 @@ provider "aws" {
 # 1. A role for the web servers
 #    - It can read ONLY the database secret, nothing else in the account.
 #      (Giving the minimum permissions needed is called "least privilege".)
-#    - It lets admins log in through Session Manager, a secure browser-based
-#      login, so we don't need to open SSH.
+#    - Administrators use Systems Manager to reach a private admin host.
 #
 # 2. Separate roles for people
 #    - Admin: full control, but must use MFA (a second login code).
@@ -222,7 +221,7 @@ provider "aws" {
 
 ```hcl
 # App servers' security group. Step 3 adds the rules that let the load balancer
-# (and optionally an admin bastion) reach it. It must exist now so the DB can reference it.
+# (and the private admin host) reach it. It must exist now so the DB can reference it.
 resource "aws_security_group" "app" {
   name_prefix = "capstone-app-"
   description = "App servers"
@@ -261,19 +260,10 @@ resource "aws_security_group" "db" {
 - **Build order:** the DB SG points to the App SG, so Terraform creates the App SG first.
 - **Naming:** `name_prefix` and `create_before_destroy` let Terraform replace a group without a name clash.
 
-## 11. main.tf, section 4: the password
+## 11. main.tf, section 4: let RDS manage the master password
 
-```hcl
-resource "random_password" "db" {
-  length           = 24
-  special          = true
-  override_special = "!#$%^&*()-_=+"
-}
-```
-
-- This generates a 24-character password when called, so nothing is hardcoded.
-- `override_special` limits the symbols because RDS rejects `/`, `@`, `"`, and spaces in passwords.
-- Tradeoff: the generated value is stored in Terraform state, which is why the state file must never be committed. In production, use encrypted optiokns.
+RDS generates the master password and stores it in a Secrets Manager secret
+associated with the DB instance. Terraform does not set a literal `password`.
 
 ## 12. main.tf, section 5: the RDS instance
 
@@ -285,7 +275,7 @@ resource "aws_db_instance" "main" {
   allocated_storage      = 20
   db_name                = var.db_name
   username               = var.db_username
-  password               = random_password.db.result
+  manage_master_user_password = true
   db_subnet_group_name   = var.db_subnet_group_name
   vpc_security_group_ids = [aws_security_group.db.id]
 
@@ -306,6 +296,15 @@ resource "aws_db_instance" "main" {
 - `skip_final_snapshot` and `deletion_protection = false`: lab-only settings so `terraform destroy` works cleanly.
 - Extra features (Performance Insights, enhanced monitoring, read replicas) are left off on purpose, because the lab warns they can cost money.
 
+After the DB resource, read the RDS-managed secret version:
+
+```hcl
+data "aws_secretsmanager_secret_version" "rds_master" {
+  secret_id  = one(aws_db_instance.main.master_user_secret[*].secret_arn)
+  depends_on = [aws_db_instance.main]
+}
+```
+
 ## 13. main.tf, section 6: the secret
 
 ```hcl
@@ -320,7 +319,7 @@ resource "aws_secretsmanager_secret_version" "db" {
   secret_string = jsonencode({
     username  = var.db_username
     user_name = var.db_username
-    password  = random_password.db.result
+    password  = jsondecode(data.aws_secretsmanager_secret_version.rds_master.secret_string).password
     host      = aws_db_instance.main.address
     port      = aws_db_instance.main.port
     db        = var.db_name
@@ -330,10 +329,12 @@ resource "aws_secretsmanager_secret_version" "db" {
 }
 ```
 
-- Two resources: the secret (the container) and the version (the content).
-- `host` comes from the RDS instance, so Terraform builds the secret after the database exists.
+- RDS owns its master credential secret. The separate `Mydbsecret` connection secret
+  mirrors that generated password and adds the database endpoint and name. Confirm the
+  PHP app's exact secret field names before relying on database queries.
+- `host` comes from the RDS instance, so Terraform builds the app secret after the database exists.
 - `recovery_window_in_days = 0` deletes the secret immediately on destroy. Otherwise AWS holds the name for days and a redeploy fails with "scheduled for deletion." Lab-only setting.
-- **IMPORTANT:** the key names (`username`/`user_name`, `db`/`dbname`) and the secret name are a guess. Open the PHP code or the Example-LT user data, find what name and keys the app reads from Secrets Manager, and delete the extras so they match exactly. If they don't match, the app can't connect.
+- The app secret is named `Mydbsecret`; the RDS-managed secret is separate and AWS controls its name.
 
 ## 14. Deploy the database and verify (checkpoint)
 
@@ -352,7 +353,7 @@ output "secret_arn" {
 Run:
 ```bash
 terraform fmt        # tidies formatting
-terraform init       # downloads the aws and random providers
+terraform init       # downloads the AWS provider
 terraform validate   # checks syntax
 terraform plan       # preview: read it before applying
 terraform apply      # type "yes" to confirm
@@ -365,6 +366,13 @@ aws rds describe-db-instances --db-instance-identifier capstone-mysql \
   --query 'DBInstances[0].[DBInstanceStatus,PubliclyAccessible,StorageEncrypted,DBName]'
 ```
 Expect `available`, `false`, `true`, and `countries`.
+
+Confirm RDS itself is managing the master password:
+```bash
+aws rds describe-db-instances --db-instance-identifier capstone-mysql \
+  --query 'DBInstances[0].MasterUserSecret.SecretArn' --output text
+```
+This should return the ARN of the RDS-managed secret.
 
 ```bash
 aws secretsmanager describe-secret --secret-id Mydbsecret --query Name
@@ -426,7 +434,7 @@ Replace your `aws_security_group.app` block from step 10 with this version (it a
 ```hcl
 resource "aws_security_group" "app" {
   name_prefix = "capstone-app-"
-  description = "App servers: HTTP only from the ALB, SSH only from bastion"
+  description = "App servers: HTTP only from the ALB, SSH only from private admin host"
   vpc_id      = var.vpc_id
 
   ingress {
@@ -437,16 +445,12 @@ resource "aws_security_group" "app" {
     security_groups = [aws_security_group.alb.id]
   }
 
-  # Optional: SSH only from the admin bastion host (see the bastion_sg_id variable in step 19)
-  dynamic "ingress" {
-    for_each = var.bastion_sg_id == null ? [] : [var.bastion_sg_id]
-    content {
-      description     = "SSH from admin bastion only"
-      from_port       = 22
-      to_port         = 22
-      protocol        = "tcp"
-      security_groups = [ingress.value]
-    }
+  ingress {
+    description     = "SSH from admin bastion only"
+    from_port       = 22
+    to_port         = 22
+    protocol        = "tcp"
+    security_groups = [aws_security_group.bastion.id]
   }
 
   egress {
@@ -460,8 +464,8 @@ resource "aws_security_group" "app" {
 }
 ```
 - The web servers accept web traffic **only from the ALB**, so nobody can reach them directly.
-- The lab requires SSH access for administrators. The `dynamic` block adds an SSH rule only if you supply a bastion's security group, and it never opens SSH to the internet.
-- This references `var.bastion_sg_id`, which you add in step 19.
+- App servers accept SSH only from the private admin host security group. Reach the admin host through Systems Manager.
+- The existing Academy key pair (`vockey`) remains configured for SSH access; keep its private `.pem` file on your computer and never commit or share it.
 
 ## 18. main.tf: ALB, target group, and listener
 
@@ -514,20 +518,20 @@ variable "app_subnet_ids" {
 
 variable "instance_profile_name" {
   type        = string
-  default     = "LabInstanceProfile"
+  default     = "Inventory-App-Role"
   description = "Pre-provisioned lab instance profile. IAM cannot be created in the lab."
 }
 
 variable "source_launch_template_name" {
   type        = string
-  default     = "Example-LT"
+  default     = "Project-LT"
   description = "Lab's launch template. We read its AMI and user data (PHP app + SQL dump)."
 }
 
-variable "bastion_sg_id" {
+variable "ssh_key_name" {
   type        = string
-  default     = null
-  description = "Optional: security group of the admin bastion host allowed to SSH to app servers"
+  default     = "vockey"
+  description = "Existing Academy key pair used for SSH access to private app servers"
 }
 
 variable "asg_min" {
@@ -548,7 +552,6 @@ variable "asg_desired" {
 Add your private subnets to `terraform.tfvars`:
 ```hcl
 app_subnet_ids = ["subnet-ccc", "subnet-ddd"]
-# bastion_sg_id = "sg-xxxxxxxx"   # uncomment if the lab has an admin/bastion host
 ```
 
 ## 20. main.tf: read the lab's launch template
@@ -558,7 +561,7 @@ data "aws_launch_template" "source" {
   name = var.source_launch_template_name
 }
 ```
-A `data` block reads something that already exists instead of creating it. This is how we reuse the lab's `Example-LT`, which already has the PHP app and SQL dump built in.
+A `data` block reads something that already exists instead of creating it. This is how we reuse the lab's launch template. The assignment text calls it `Example-LT`; your active lab provides `Project-LT`. Use the name that exists in your account.
 
 ## 21. main.tf: our launch template
 
@@ -567,6 +570,7 @@ resource "aws_launch_template" "app" {
   name_prefix   = "capstone-app-"
   image_id      = data.aws_launch_template.source.image_id
   instance_type = "t2.micro"
+  key_name      = var.ssh_key_name
   user_data     = data.aws_launch_template.source.user_data # already base64-encoded
 
   iam_instance_profile {
@@ -589,7 +593,7 @@ resource "aws_launch_template" "app" {
 }
 ```
 - A launch template is the recipe for each server: which image, what size, which role, which firewall, and what to run on startup.
-- We copy the image and startup script from `Example-LT` and attach **our own** security group.
+- We copy the image and startup script from `Project-LT` and attach **our own** security group.
 - `t2.micro` is required by the lab. `http_tokens = "required"` forces the more secure version of the instance metadata service.
 
 ## 22. main.tf: the Auto Scaling group
@@ -652,6 +656,10 @@ output "target_group_arn" {
 output "app_sg_id" {
   value = aws_security_group.app.id
 }
+
+output "bastion_private_ip" {
+  value = aws_instance.bastion.private_ip
+}
 ```
 `alb_dns_name` is your website URL.
 
@@ -674,12 +682,10 @@ You want `healthy`. While they're `initial` or `unhealthy`, give them a few more
 
 # Part 5: Step 4 of the lab, import the data (manual step)
 
-This step is not in Terraform. The database is private (no internet path), so the import has to run from a server inside the VPC. The SQL dump file ships inside the Example-LT image, so it's already on the app servers.
+This step is not in Terraform. The database is private (no internet path), so the import has to run from a server inside the VPC. The SQL dump file ships inside the Project-LT image, so it's already on the app servers.
 
 ## 26. Get onto an app server
-Use whichever the lab allows:
-- **SSH through the lab's bastion/admin host** (the lab requires admin SSH access), or
-- **Session Manager** (EC2 console > select instance > Connect > Session Manager), if the lab's role permits it.
+Use Systems Manager Run Command or Session Manager to access an app instance in a private subnet. The app instances are registered with Systems Manager through the lab's instance profile. Keep port 22 closed to the internet.
 
 ## 27. Find the dump file and install the MySQL client
 ```bash
@@ -745,9 +751,9 @@ Then confirm in the console that the RDS instance, load balancer, and EC2 instan
 
 # Design summary notes (for your written summary and presentation)
 
-**Tooling:** Terraform. Alternatives considered: CloudFormation (runs from the console with no credentials to manage, but can't read the existing Example-LT's contents and is more verbose), AWS CDK and Pulumi (more powerful, but extra tooling for a small project). Terraform's data sources let us reference the lab's existing VPC, subnets, DB subnet group, and launch template cleanly.
+**Tooling:** Terraform. Alternatives considered: CloudFormation (runs from the console with no credentials to manage, but can't read the existing Project-LT's contents and is more verbose), AWS CDK and Pulumi (more powerful, but extra tooling for a small project). Terraform's data sources let us reference the lab's existing VPC, subnets, DB subnet group, and launch template cleanly.
 
-**Security decisions:** only the ALB is internet-facing; web servers are in private subnets and accept traffic only from the ALB; the database is private, encrypted, and accepts connections only from the web servers; credentials are generated by code and stored in Secrets Manager, never hardcoded; IMDSv2 required on instances.
+**Security decisions:** only the ALB is internet-facing; web servers are in private subnets and accept traffic only from the ALB; the database is private, encrypted, and accepts connections only from the web servers; RDS generates and manages the master password in Secrets Manager, and the app connection secret is also stored there; IMDSv2 is required on instances.
 
 **Couldn't do in code:** the SQL dump import (the database is private, so it must run from inside the VPC) and IAM (the lab blocks creating roles and policies).
 

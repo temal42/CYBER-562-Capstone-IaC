@@ -3,3 +3,6 @@
 *.tfstate.*
 *.tfvars
 crash.log
+.env.academy
+*.tfplan
+*.pem

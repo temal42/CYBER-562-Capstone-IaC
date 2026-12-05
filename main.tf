@@ -1,8 +1,7 @@
 terraform {
   required_version = ">= 1.5"
   required_providers {
-    aws    = { source = "hashicorp/aws", version = "~> 5.0" }
-    random = { source = "hashicorp/random", version = "~> 3.5" }
+    aws = { source = "hashicorp/aws", version = "~> 5.0" }
   }
 }
 
@@ -21,8 +20,7 @@ provider "aws" {
 # 1. A role for the web servers
 #    - It can read ONLY the database secret, nothing else in the account.
 #      (Giving the minimum permissions needed is called "least privilege".)
-#    - It lets admins log in through Session Manager, a secure browser-based
-#      login, so we don't need to open SSH.
+#    - It can let admins log in through Session Manager instead of SSH.
 #
 # 2. Separate roles for people
 #    - Admin: full control, but must use MFA (a second login code).
@@ -72,7 +70,7 @@ resource "aws_security_group" "alb" {
 
 resource "aws_security_group" "app" {
   name_prefix = "capstone-app-"
-  description = "App servers: HTTP only from the ALB, SSH only from bastion"
+  description = "App servers: HTTP from ALB and SSH from bastion"
   vpc_id      = var.vpc_id
 
   ingress {
@@ -83,15 +81,12 @@ resource "aws_security_group" "app" {
     security_groups = [aws_security_group.alb.id]
   }
 
-  dynamic "ingress" {
-    for_each = var.bastion_sg_id == null ? [] : [var.bastion_sg_id]
-    content {
-      description     = "SSH from admin bastion only"
-      from_port       = 22
-      to_port         = 22
-      protocol        = "tcp"
-      security_groups = [ingress.value]
-    }
+  ingress {
+    description     = "SSH from admin bastion only"
+    from_port       = 22
+    to_port         = 22
+    protocol        = "tcp"
+    security_groups = [aws_security_group.bastion.id]
   }
 
   egress {
@@ -101,6 +96,39 @@ resource "aws_security_group" "app" {
     cidr_blocks = ["0.0.0.0/0"]
   }
   lifecycle { create_before_destroy = true }
+}
+
+resource "aws_security_group" "bastion" {
+  name_prefix = "capstone-bastion-"
+  description = "Private admin access host"
+  vpc_id      = var.vpc_id
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  lifecycle { create_before_destroy = true }
+}
+
+resource "aws_instance" "bastion" {
+  ami                         = data.aws_launch_template.source.image_id
+  instance_type               = "t2.micro"
+  subnet_id                   = var.app_subnet_ids[0]
+  associate_public_ip_address = false
+  key_name                    = var.ssh_key_name
+  vpc_security_group_ids      = [aws_security_group.bastion.id]
+
+  iam_instance_profile = var.instance_profile_name
+
+  metadata_options {
+    http_tokens                 = "required"
+    http_put_response_hop_limit = 1
+  }
+
+  tags = { Name = "capstone-bastion" }
 }
 
 resource "aws_security_group" "db" {
@@ -118,27 +146,16 @@ resource "aws_security_group" "db" {
   lifecycle { create_before_destroy = true }
 }
 
-############################################################################
-# Database password: generated, never typed into code.
-# TRADEOFF: random_password is stored in Terraform state. Keep state out of git
-# (see .gitignore note in README). Recommended in production: remote encrypted
-############################################################################
-resource "random_password" "db" {
-  length           = 24
-  special          = true
-  override_special = "!#$%^&*()-_=+"   # excludes / @ " and space, which RDS rejects
-}
-
 resource "aws_db_instance" "main" {
-  identifier             = "capstone-mysql"
-  engine                 = "mysql"
-  instance_class         = var.db_instance_class
-  allocated_storage      = 20
-  db_name                = var.db_name
-  username               = var.db_username
-  password               = random_password.db.result
-  db_subnet_group_name   = var.db_subnet_group_name
-  vpc_security_group_ids = [aws_security_group.db.id]
+  identifier                  = "capstone-mysql"
+  engine                      = "mysql"
+  instance_class              = var.db_instance_class
+  allocated_storage           = 20
+  db_name                     = var.db_name
+  username                    = var.db_username
+  manage_master_user_password = true
+  db_subnet_group_name        = var.db_subnet_group_name
+  vpc_security_group_ids      = [aws_security_group.db.id]
 
   publicly_accessible     = false
   storage_encrypted       = true
@@ -148,10 +165,15 @@ resource "aws_db_instance" "main" {
   deletion_protection     = false # lab only; enable in production
 }
 
+data "aws_secretsmanager_secret_version" "rds_master" {
+  secret_id  = one(aws_db_instance.main.master_user_secret[*].secret_arn)
+  depends_on = [aws_db_instance.main]
+}
+
 ############################################################################
 # Secrets Manager: connection info the PHP app reads at runtime.
-# ASSUMPTION: key names below cover common variants -- verify against the PHP
-# code / Example-LT user data and trim or rename to match.
+# ASSUMPTION: key names below cover common variants -- verify against the
+# provided PHP application's Secrets Manager lookup and trim or rename to match.
 ############################################################################
 resource "aws_secretsmanager_secret" "db" {
   name                    = var.secret_name
@@ -164,7 +186,7 @@ resource "aws_secretsmanager_secret_version" "db" {
   secret_string = jsonencode({
     username  = var.db_username
     user_name = var.db_username
-    password  = random_password.db.result
+    password  = jsondecode(data.aws_secretsmanager_secret_version.rds_master.secret_string).password
     host      = aws_db_instance.main.address
     port      = aws_db_instance.main.port
     db        = var.db_name
@@ -207,12 +229,13 @@ resource "aws_lb_listener" "http" {
 }
 
 ############################################################################
-# Launch template (built from the lab's Example-LT: same AMI + user data)
+# Launch template (built from the lab's Project-LT: same AMI + user data)
 ############################################################################
 resource "aws_launch_template" "app" {
   name_prefix   = "capstone-app-"
   image_id      = data.aws_launch_template.source.image_id
   instance_type = "t2.micro"
+  key_name      = var.ssh_key_name
   user_data     = data.aws_launch_template.source.user_data # already base64
 
   iam_instance_profile {
@@ -290,4 +313,8 @@ output "target_group_arn" {
 
 output "app_sg_id" {
   value = aws_security_group.app.id
+}
+
+output "bastion_private_ip" {
+  value = aws_instance.bastion.private_ip
 }
