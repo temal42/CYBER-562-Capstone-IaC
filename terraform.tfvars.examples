@@ -1,2 +1,11 @@
+# ---- Required (no defaults) ----
 vpc_id               = "vpc-xxxxxxxx"
+public_subnet_ids    = ["subnet-aaaaaaaa", "subnet-bbbbbbbb"]
+app_subnet_ids       = ["subnet-cccccccc", "subnet-dddddddd"]
 db_subnet_group_name = "your-db-subnet-group"
+
+# ---- Optional (uncomment to use) ----
+# bastion_sg_id               = "sg-xxxxxxxx"
+# secret_name                 = "Mydbsecret"
+# instance_profile_name       = "LabInstanceProfile"
+# source_launch_template_name = "Example-LT"
