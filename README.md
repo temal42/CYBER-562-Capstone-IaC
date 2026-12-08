@@ -746,24 +746,3 @@ Then confirm in the console that the RDS instance, load balancer, and EC2 instan
 | Website loads but queries fail | Secret name or keys don't match what the PHP app reads (step 13), or the SQL import wasn't done (Part 5). |
 | Redeploy says secret scheduled for deletion | `recovery_window_in_days = 0` missing. |
 | `terraform plan` asks for variable values | Missing entry in `terraform.tfvars`. |
-
----
-
-# Design summary notes (for your written summary and presentation)
-
-**Tooling:** Terraform. Alternatives considered: CloudFormation (runs from the console with no credentials to manage, but can't read the existing Project-LT's contents and is more verbose), AWS CDK and Pulumi (more powerful, but extra tooling for a small project). Terraform's data sources let us reference the lab's existing VPC, subnets, DB subnet group, and launch template cleanly.
-
-**Security decisions:** only the ALB is internet-facing; web servers are in private subnets and accept traffic only from the ALB; the database is private, encrypted, and accepts connections only from the web servers; RDS generates and manages the master password in Secrets Manager, and the app connection secret is also stored there; IMDSv2 is required on instances.
-
-**Couldn't do in code:** the SQL dump import (the database is private, so it must run from inside the VPC) and IAM (the lab blocks creating roles and policies).
-
-**What I'd recommend with full access:** HTTPS with an ACM certificate and AWS WAF on the ALB; RDS Multi-AZ with automated backups; least-privilege IAM roles and Session Manager instead of SSH; a KMS customer-managed key; Secrets Manager rotation; VPC endpoints so Secrets Manager traffic stays inside the VPC; CloudTrail, GuardDuty, and Security Hub; ElastiCache for repeated queries; remote encrypted Terraform state; a CI/CD pipeline for deployments.
-
----
-
-# Submission checklist
-- [ ] Wait to submit until after your presentation
-- [ ] Presentation file (not screenshots)
-- [ ] IaC files: `main.tf`, `variables.tf`, `terraform.tfvars.example`, `.gitignore`, `README.md`
-- [ ] Do **not** include `terraform.tfvars`, `terraform.tfstate`, or the `.terraform/` folder (delete them before zipping; a zip ignores `.gitignore`)
-- [ ] Architecture diagram, working app demo, design-decisions summary (with the tooling section above)
